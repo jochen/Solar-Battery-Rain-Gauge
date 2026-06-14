@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__mempalace__mempalace_search",
+      "mcp__mempalace__mempalace_kg_query",
+      "mcp__mempalace__mempalace_kg_add",
+      "mcp__mempalace__mempalace_add_drawer"
+    ]
+  }
+}
