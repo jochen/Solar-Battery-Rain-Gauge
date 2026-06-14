@@ -129,3 +129,7 @@ bei Änderung/Heartbeat statt jedem Wake) · HX711-Median gegen Wind-Rauschen ·
 BSSID/Channel-Caching im RTC für schnelleren Reconnect · Siphon-Auto-Tara ·
 Node-RED-Auswertung (mm/Intensität, Siphon-Reset) → InfluxDB/Grafana · finale
 Tara mit montierter Mechanik.
+
+## Lizenz
+
+MIT — siehe [LICENSE](LICENSE).

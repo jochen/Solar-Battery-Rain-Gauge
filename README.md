@@ -128,3 +128,7 @@ on change/heartbeat instead of every wake) · HX711 median against wind noise ·
 BSSID/channel caching in RTC for faster reconnect · siphon auto-tare · Node-RED
 evaluation (mm/intensity, siphon reset) → InfluxDB/Grafana · final tare with the
 mechanics mounted.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
