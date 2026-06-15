@@ -23,7 +23,9 @@ Pro Aufwachen läuft ein linearer Zyklus und danach zurück in den Deep Sleep:
 1. Wägezelle (HX711) mit Power-Gate einschalten, einschwingen lassen, geglättet messen
 2. Umweltsensor AHT20 + BMP280 (Temperatur/Feuchte/Druck) lesen
 3. Batteriespannung messen
-4. WiFi (statische IP → schneller Connect) + MQTT: retained Config übernehmen, State publizieren, ggf. OTA
+4. **Nur wenn nötig** (Gewicht geändert · Heartbeat fällig · erster Boot):
+   Umweltsensor lesen, WiFi (statische IP + gecachtes BSSID/Channel → schneller
+   Connect) + MQTT: retained Config + `cmd` übernehmen, State publizieren, ggf. OTA
 5. Nächstes Intervall **adaptiv** wählen und schlafen legen
 
 **Adaptiv:** Solange sich das Gewicht kaum ändert (trocken), wird selten gemessen
@@ -31,6 +33,12 @@ Pro Aufwachen läuft ein linearer Zyklus und danach zurück in den Deep Sleep:
 Gerät für einige Zyklen auf ein feines Intervall (`wet_interval`) um — feine
 Auflösung bei Regen, sparsam bei Trockenheit. Der letzte Wert überlebt den Deep
 Sleep im RTC-Memory.
+
+**Energie:** Der teuerste Posten ist WiFi. Trockene Wakes ohne Gewichtsänderung
+sind daher **reine Mess-Wakes ohne WiFi**; gesendet wird nur bei einer Änderung
+(Regen) oder spätestens per **Heartbeat** (`heartbeat_s`), der auch das OTA-Fenster
+offen hält. Das Gewicht ist der Median mehrerer Einzelmessungen → robust gegen
+Schwingen der Flasche im Wind.
 
 ## Hardware
 
@@ -79,13 +87,21 @@ Topic-Prefix: `ohm/garten/regenmesser`
   gecacht, also **live tunebar ohne Reflashen**:
   `dry_interval_s`, `wet_interval_s`, `heartbeat_s`, `change_threshold_g`,
   `wet_hold_cycles`, `cal_factor`, sowie `fw_version` + `fw_url` (siehe OTA)
-- **`…/cmd`** — Kommandos (`tare`, `calibrate:<gramm>`) *(geplant)*
+- **`…/cmd`** (retained senden) — Kommandos als Klartext: `tare` (leere Zelle taren)
+  oder `calibrate:<gramm>` (bekannte Masse auflegen). Das Gerät führt das Kommando
+  beim nächsten Connect aus, **leert das Topic danach** (retained `""`) und meldet
+  das Ergebnis retained auf **`…/cmd/result`**. Kalibrieren ist zweistufig: erst
+  `tare`, im nächsten Zyklus mit aufgelegter Masse `calibrate:<gramm>`.
 
 ## OTA (drahtloses Update)
 
 HTTP-Pull-OTA, getriggert über die retained Config: setzt man dort `fw_version`
 (≠ laufender Version) + `fw_url`, zieht das Gerät beim nächsten Aufwachen die
 `.bin` per HTTP, flasht sie und rebootet. Kein BLE, kein MQTT-Chunking.
+
+> **Latenz:** OTA wird nur geprüft, während WiFi an ist. Bei Trockenheit ist das
+> erst beim nächsten Heartbeat (`heartbeat_s`, Default 1 h); bei Regen früher.
+> Wer schneller updaten will, setzt `heartbeat_s` per Config kurzzeitig herunter.
 
 Das Skript **`ota_deploy.sh`** automatisiert den ganzen Vorgang:
 
@@ -124,11 +140,14 @@ Flash sind weitere Updates drahtlos.)
 Batteriespannung, adaptiver Deep-Sleep, WiFi (statische IP), MQTT-State,
 retained-Config-Übernahme, HTTP-Pull-OTA, `ota_deploy.sh`.
 
-**Offen:** `cmd` tare/calibrate via MQTT · Sendelogik energiesparender (WiFi nur
-bei Änderung/Heartbeat statt jedem Wake) · HX711-Median gegen Wind-Rauschen ·
-BSSID/Channel-Caching im RTC für schnelleren Reconnect · Siphon-Auto-Tara ·
-Node-RED-Auswertung (mm/Intensität, Siphon-Reset) → InfluxDB/Grafana · finale
-Tara mit montierter Mechanik.
+**Implementiert (noch am montierten Gerät zu verifizieren):** `cmd`
+tare/calibrate via MQTT · energiesparende Sendelogik (WiFi nur bei
+Änderung/Heartbeat) · HX711-Median gegen Wind-Rauschen · BSSID/Channel-Caching im
+RTC für schnelleren Reconnect.
+
+**Offen:** Siphon-Auto-Tara (braucht montierte Mechanik) · Node-RED-Auswertung
+(mm/Intensität, Siphon-Reset) → InfluxDB/Grafana · finale Tara mit montierter
+Mechanik.
 
 ## Lizenz
 

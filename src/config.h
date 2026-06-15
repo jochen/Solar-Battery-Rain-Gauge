@@ -60,6 +60,9 @@ struct RainConfig {
 // Siphon-Erkennung: grosser Negativsprung -> Entleerung, serverseitig Reset + Auto-Tara
 #define SIPHON_DROP_G              50.0f
 
+// Anzahl Einzelmessungen fuer den Median (ungerade) - robust gegen Schwingen/Wind-Ausreisser
+#define HX711_MEDIAN_SAMPLES       15
+
 // ===================== Kalibrier-/Bench-Modus =====================
 // 1 = bleibt wach, interaktive Serial-Schleife (tare/calibrate), kein Deep Sleep.
 // 0 = normaler Messzyklus mit Deep Sleep.

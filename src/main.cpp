@@ -17,16 +17,22 @@
 #error "secrets.h fehlt - bitte secrets.h.example nach secrets.h kopieren und ausfuellen"
 #endif
 
-const char *VERSION = "0.3";
+const char *VERSION = "0.4";
 const char *BUILDTIME_STR = BUILDTIME;
 
 #define uS_PER_S 1000000ULL
 
 // ---- Persistenz ueber Deep Sleep (RTC) ----
-RTC_DATA_ATTR int      bootCount   = 0;
-RTC_DATA_ATTR float    lastGrams   = NAN;   // letzter gesendeter Wert
-RTC_DATA_ATTR uint16_t wetCounter  = 0;     // Restzyklen im wet-Modus
-RTC_DATA_ATTR RainConfig rtcCfg;            // Config-Cache (per MQTT befuellbar)
+RTC_DATA_ATTR int      bootCount     = 0;
+RTC_DATA_ATTR float    lastGrams     = NAN;  // Gewicht des letzten Wakeups (Aenderungserkennung)
+RTC_DATA_ATTR uint16_t wetCounter    = 0;    // Restzyklen im wet-Modus
+RTC_DATA_ATTR uint32_t secsSinceSend = 0;    // Sekunden seit letztem WiFi/MQTT-Send (Heartbeat)
+RTC_DATA_ATTR RainConfig rtcCfg;             // Config-Cache (per MQTT befuellbar)
+
+// Schneller Reconnect: AP-BSSID + Channel ueber Deep Sleep merken (spart den WiFi-Scan)
+RTC_DATA_ATTR uint8_t  rtcBssid[6]   = {0};
+RTC_DATA_ATTR uint8_t  rtcChannel    = 0;     // 0 = ungueltig
+RTC_DATA_ATTR bool     rtcBssidValid = false;
 
 Preferences prefs;
 
@@ -115,15 +121,33 @@ static void measureWeight() {
     hx711Power(false);
     return;
   }
-  // ein paar Updates fuer geglaetteten Wert
-  for (int i = 0; i < 16; i++) { while (!LoadCell.update()); }
-  grams  = LoadCell.getData();
+  // Median ueber mehrere Messungen -> robust gegen Schwingen/Wind-Ausreisser
+  // (getData() ist bereits der gleitende Mittelwert der Lib; der Median darueber
+  //  verwirft einzelne Schwing-Ausreisser, die den wet-Trigger sonst grenzwertig machten)
+  float samples[HX711_MEDIAN_SAMPLES];
+  for (int i = 0; i < HX711_MEDIAN_SAMPLES; i++) {
+    while (!LoadCell.update());          // auf frische Wandlung warten
+    samples[i] = LoadCell.getData();
+  }
+  // Insertion-Sort (kleines N) und Median nehmen
+  for (int i = 1; i < HX711_MEDIAN_SAMPLES; i++) {
+    float key = samples[i];
+    int j = i - 1;
+    while (j >= 0 && samples[j] > key) { samples[j + 1] = samples[j]; j--; }
+    samples[j + 1] = key;
+  }
+  grams = samples[HX711_MEDIAN_SAMPLES / 2];
   hx711Power(false);
 }
 
 // ================== WiFi ==================
-// Minimal: statische IP -> kein DHCP -> schneller Connect.
-// TODO: BSSID/Channel in RTC-Mem cachen fuer noch schnelleren Reconnect.
+// Statische IP -> kein DHCP, plus gecachtes BSSID/Channel -> kein Scan = schnellster Connect.
+static bool waitWifi(uint32_t timeout_ms) {
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeout_ms) delay(50);
+  return WiFi.status() == WL_CONNECTED;
+}
+
 static bool connectWifi(uint32_t timeout_ms = 10000) {
   IPAddress ip, gw, sn, dns;
   ip.fromString(WIFI_STATIC_IP);
@@ -133,12 +157,30 @@ static bool connectWifi(uint32_t timeout_ms = 10000) {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.config(ip, gw, sn, dns);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeout_ms) {
-    delay(50);
+
+  bool ok = false;
+  // 1) Schnellversuch mit gecachtem BSSID+Channel (ueberspringt den Scan)
+  if (rtcBssidValid && rtcChannel > 0) {
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD, rtcChannel, rtcBssid);
+    ok = waitWifi(4000);
+    if (!ok) {
+      Serial.println(F("WiFi: BSSID-Cache fehlgeschlagen -> voller Scan"));
+      WiFi.disconnect(true);
+      rtcBssidValid = false;
+    }
   }
-  return WiFi.status() == WL_CONNECTED;
+  // 2) Fallback: normaler Connect mit Scan
+  if (!ok) {
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    ok = waitWifi(timeout_ms);
+  }
+  // BSSID/Channel fuer den naechsten Wake merken
+  if (ok) {
+    memcpy(rtcBssid, WiFi.BSSID(), 6);
+    rtcChannel    = WiFi.channel();
+    rtcBssidValid = true;
+  }
+  return ok;
 }
 
 static void wifiOff() {
@@ -152,13 +194,25 @@ PubSubClient mqtt(netClient);
 
 bool   configReceived = false;
 String otaUrl = "", otaVersion = "";
+bool   cmdReceived = false;
+String cmdStr = "";
 
 static String clientId() {
   return String("regenmesser-") + String((uint32_t)ESP.getEfuseMac(), HEX);
 }
 
-// Retained Config uebernehmen: nur vorhandene Felder ueberschreiben Defaults/RTC-Cache.
+// Retained Config (JSON) uebernehmen bzw. cmd (Klartext) entgegennehmen.
 static void onMqttMessage(char *topic, byte *payload, unsigned int len) {
+  // ---- cmd-Topic: Klartext "tare" / "calibrate:<gramm>" ----
+  if (strcmp(topic, TOPIC_PREFIX "/cmd") == 0) {
+    if (len == 0) return;                 // leerer retained Payload = bereits abgearbeitet
+    cmdStr = "";
+    for (unsigned int i = 0; i < len; i++) cmdStr += (char)payload[i];
+    cmdStr.trim();
+    cmdReceived = (cmdStr.length() > 0);
+    return;
+  }
+  // ---- config-Topic: JSON, nur vorhandene Felder ueberschreiben Defaults/RTC-Cache ----
   JsonDocument doc;
   if (deserializeJson(doc, payload, len)) return;
   rtcCfg.dry_interval_s     = doc["dry_interval_s"]     | rtcCfg.dry_interval_s;
@@ -193,6 +247,56 @@ static void doOtaIfRequested() {
   // Erfolg -> Reboot durch die Lib (kcommt hier nicht zurueck)
 }
 
+// cmd ausfuehren (tare / calibrate:<gramm>). Danach .../cmd retained leeren, damit es
+// nicht jeden Wake erneut ausgefuehrt wird, und Ergebnis retained nach .../cmd/result.
+// Ablauf zum Kalibrieren: erst "tare" (Zelle leer) senden, naechsten Zyklus bekannte
+// Masse auflegen und "calibrate:<gramm>" senden.
+static void executeCmd() {
+  if (!cmdReceived) return;
+  Serial.printf("CMD empfangen: '%s'\n", cmdStr.c_str());
+
+  pinMode(PIN_HX711_POWER, OUTPUT);
+  hx711Power(true);
+  delay(10);
+  float cal  = prefs.getFloat(NVS_CAL_FACTOR, rtcCfg.cal_factor);
+  long  tare = prefs.getLong(NVS_TARE_OFFSET, 0);
+  LoadCell.begin();
+  LoadCell.setCalFactor(cal);
+  LoadCell.start(1500, false);
+  if (tare != 0) LoadCell.setTareOffset(tare);
+  for (int i = 0; i < 16; i++) { while (!LoadCell.update()); }   // einschwingen
+
+  String result;
+  if (cmdStr == "tare") {
+    LoadCell.tareNoDelay();
+    unsigned long s = millis();
+    while (!LoadCell.getTareStatus() && (millis() - s) < 3000) LoadCell.update();
+    long off = LoadCell.getTareOffset();
+    prefs.putLong(NVS_TARE_OFFSET, off);
+    result = String("tare ok, offset=") + off;
+  } else if (cmdStr.startsWith("calibrate:")) {
+    float known = cmdStr.substring(10).toFloat();
+    if (known != 0.0f) {
+      LoadCell.refreshDataSet();
+      float newCal = LoadCell.getNewCalibration(known);
+      prefs.putFloat(NVS_CAL_FACTOR, newCal);
+      rtcCfg.cal_factor = newCal;
+      result = String("calibrate ok @") + String(known, 1) + "g, cal=" + String(newCal, 3);
+    } else {
+      result = "calibrate ignoriert (gramm=0)";
+    }
+  } else {
+    result = String("unbekanntes cmd: ") + cmdStr;
+  }
+  hx711Power(false);
+
+  Serial.printf("CMD: %s\n", result.c_str());
+  mqtt.publish(TOPIC_PREFIX "/cmd", (const uint8_t *)"", 0, true);   // retained cmd loeschen
+  mqtt.publish(TOPIC_PREFIX "/cmd/result", result.c_str(), true);    // Ergebnis retained
+  cmdReceived = false;
+  cmdStr = "";
+}
+
 // Verbinden, retained Config holen, state publizieren, ggf. OTA (laeuft solange WiFi an ist).
 static bool mqttCycle() {
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
@@ -207,11 +311,19 @@ static bool mqttCycle() {
     return false;
   }
 
-  // retained Config abholen (Broker liefert sofort nach subscribe)
+  // retained Config + cmd abholen (Broker liefert sie sofort nach subscribe)
   configReceived = false;
+  cmdReceived    = false;
   mqtt.subscribe(TOPIC_PREFIX "/config");
+  mqtt.subscribe(TOPIC_PREFIX "/cmd");
   unsigned long s = millis();
-  while (!configReceived && (millis() - s) < 800) mqtt.loop();
+  while ((millis() - s) < 800) mqtt.loop();   // Fenster zum Einsammeln beider Topics
+
+  // cmd (tare/calibrate) ausfuehren, danach Gewicht neu messen damit der state stimmt
+  if (cmdReceived) {
+    executeCmd();
+    measureWeight();
+  }
 
   // state publizieren
   JsonDocument doc;
@@ -291,20 +403,20 @@ static void interactiveCalibration() {
   }
 }
 
+// Aenderung gegenueber dem letzten Wakeup? (Trigger fuer wet-Modus UND fuers Senden)
+static bool weightChanged() {
+  if (isnan(lastGrams) || isnan(grams)) return false;
+  return fabsf(grams - lastGrams) >= rtcCfg.change_threshold_g;
+}
+
 // ================== Adaptive Sleep-Entscheidung ==================
-static uint32_t decideSleepSeconds() {
-  bool changed = false;
-  if (!isnan(lastGrams) && !isnan(grams)) {
-    float d = fabsf(grams - lastGrams);
-    if (d >= rtcCfg.change_threshold_g) changed = true;
-  }
+static uint32_t decideSleepSeconds(bool changed) {
   if (changed) {
     wetCounter = rtcCfg.wet_hold_cycles;   // Regen erkannt -> wet-Modus (neu) laden
     Serial.println(F("Aenderung erkannt -> wet-Modus"));
   } else if (wetCounter > 0) {
     wetCounter--;
   }
-  lastGrams = grams;
   return (wetCounter > 0) ? rtcCfg.wet_interval_s : rtcCfg.dry_interval_s;
 }
 
@@ -329,27 +441,37 @@ void setup() {
 #else
   vbat = readBattery();
   measureWeight();
-  readEnvironment();
+
+  bool changed   = weightChanged();
+  bool firstBoot = (cause != ESP_SLEEP_WAKEUP_TIMER);          // Power-On / Reset / OTA-Reboot
+  bool heartbeat = (secsSinceSend >= rtcCfg.heartbeat_s);
+  bool doSend    = changed || firstBoot || heartbeat;
+
   printReadings(wakeup);
+  Serial.printf("send=%s (changed=%d first=%d heartbeat=%d, %us seit letztem Send)\n",
+                doSend ? "JA" : "nein", changed, firstBoot, heartbeat, secsSinceSend);
 
-  // ---- WiFi (vorerst nur Connect-Test) ----
-  unsigned long tw = millis();
-  if (connectWifi()) {
-    Serial.printf("WiFi: verbunden  IP=%s  RSSI=%d dBm  connect=%lu ms\n",
-                  WiFi.localIP().toString().c_str(), WiFi.RSSI(), millis() - tw);
-    mqttCycle();
-  } else {
-    Serial.printf("WiFi: FEHLGESCHLAGEN nach %lu ms\n", millis() - tw);
+  // ---- WiFi/MQTT nur wenn noetig (Energie sparen) ----
+  // Umweltsensor erst hier lesen - spart Strom an reinen Mess-only-Wakes.
+  if (doSend) {
+    readEnvironment();
+    unsigned long tw = millis();
+    if (connectWifi()) {
+      Serial.printf("WiFi: verbunden  IP=%s  RSSI=%d dBm  connect=%lu ms\n",
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI(), millis() - tw);
+      if (mqttCycle()) secsSinceSend = 0;   // erst bei erfolgreichem publish zuruecksetzen
+    } else {
+      Serial.printf("WiFi: FEHLGESCHLAGEN nach %lu ms\n", millis() - tw);
+    }
+    wifiOff();
   }
-  wifiOff();
 
-  // TODO Schritt 2 (weiter): retained config uebernehmen, cmd (tare/calibrate), HTTP-Pull-OTA
-  //   - retained Config ohm/garten/regenmesser/config beim Connect uebernehmen
-  //   - cmd-Topic: tare / calibrate
-  //   - state senden (nur bei Aenderung oder Heartbeat)
-  //   - Siphon-Drop (> SIPHON_DROP_G negativ) -> Auto-Tara auf Basislinie
+  // TODO (weiter): cmd (tare/calibrate) via MQTT; Siphon-Drop (> SIPHON_DROP_G negativ)
+  //                -> Auto-Tara auf Basislinie
 
-  uint32_t sleep_s = decideSleepSeconds();
+  lastGrams = grams;                          // Referenz fuer naechste Aenderungserkennung
+  uint32_t sleep_s = decideSleepSeconds(changed);
+  secsSinceSend += sleep_s;                   // Heartbeat-Uhr ueber Deep Sleep weiterzaehlen
   prefs.end();
   Serial.printf("Deep Sleep fuer %u s\n", sleep_s);
   Serial.flush();
