@@ -9,6 +9,8 @@
 #include <Adafruit_AHTX0.h>
 #include <Adafruit_BMP280.h>
 #include "esp_sleep.h"
+#include "soc/soc.h"            // WRITE_PERI_REG
+#include "soc/rtc_cntl_reg.h"   // RTC_CNTL_BROWN_OUT_REG
 #include "config.h"
 
 #if __has_include("secrets.h")
@@ -17,7 +19,7 @@
 #error "secrets.h fehlt - bitte secrets.h.example nach secrets.h kopieren und ausfuellen"
 #endif
 
-const char *VERSION = "0.4";
+const char *VERSION = "0.5";
 const char *BUILDTIME_STR = BUILDTIME;
 
 #define uS_PER_S 1000000ULL
@@ -422,6 +424,11 @@ static uint32_t decideSleepSeconds(bool changed) {
 
 // ================================================================
 void setup() {
+  // Brownout-Detektor AUS: die WiFi-Stromspitze zieht mit dem Dual-LDO-Netzteil die
+  // Spannung kurz runter -> sonst Brownout-Reset (kein echter Unterspannungsfall).
+  // Bewaehrt aus dem MqttBatteryButtons-Vorgaenger (lief so 3 Jahre).
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+
   Serial.begin(115200);
   delay(50);
   bootCount++;
