@@ -49,6 +49,9 @@ the bottle swinging in the wind.
   spikes, ~1 µA quiescent)
 - HX711 and sensor are powered from GPIOs **only while measuring** (power gating
   against quiescent draw)
+- **Brownout detector disabled** (`RTC_CNTL_BROWN_OUT_REG`): the WiFi current spike
+  briefly pulls the dual-LDO voltage below the threshold — not a real undervoltage,
+  but it otherwise caused resets mid-connect.
 
 ### Pinout
 

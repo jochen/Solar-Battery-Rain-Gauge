@@ -50,6 +50,9 @@ Schwingen der Flasche im Wind.
   Ruhestrom)
 - HX711 und Sensor werden über GPIOs **nur zum Messen** mit Strom versorgt
   (Power-Gating gegen Ruhestrom)
+- **Brownout-Detektor deaktiviert** (`RTC_CNTL_BROWN_OUT_REG`): die WiFi-Stromspitze
+  zieht die Spannung am Dual-LDO kurz unter die Schwelle — das ist kein echter
+  Unterspannungsfall, löste sonst aber Resets mitten im Connect aus.
 
 ### Pinbelegung
 
